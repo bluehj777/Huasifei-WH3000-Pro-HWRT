@@ -1,0 +1,456 @@
+# ==============================================================================
+# 工作流名称：WRT-CORE（云编译公用核心模块）
+# 作用说明：供 MTK-ALL.yml 与 WRT-TEST.yml 统一复用的核心构建流水线，支持 IPK / APK 双格式并行编译、
+#           宿主 Rust/Go/LLVM 加速、ccache 编译缓存世代轮替，以及按自建镜像站目录结构自动打包软件包
+# ==============================================================================
+name: WRT-CORE
+
+on:
+  workflow_call:
+    inputs:
+      # 机型配置文件名（对应 Config/<WRT_CONFIG>.txt）
+      WRT_CONFIG:
+        required: true
+        type: string
+      # 固件包管理器格式（IPK 或 APK）
+      WRT_FMT:
+        required: true
+        type: string
+      # 设备型号标识（用于固件命名与 Release 说明）
+      WRT_DEVICE:
+        required: true
+        type: string
+      # 自建软件源下的机型专属子目录名（如 huasifei-pro）
+      WRT_MIRROR_DIR:
+        required: true
+        type: string
+      # 自建软件源根 URL（公开项目默认传入占位域名，保护私有域名隐私）
+      WRT_MIRROR_URL:
+        required: false
+        default: ''
+        type: string
+      # 默认 LuCI 主题名称（如 argon）
+      WRT_THEME:
+        required: true
+        type: string
+      # 默认路由器主机名
+      WRT_NAME:
+        required: true
+        type: string
+      # 默认无线 SSID 前缀（双频机型自动生成 <SSID>-2G / <SSID>-5G）
+      WRT_SSID:
+        required: true
+        type: string
+      # 默认无线密码
+      WRT_WORD:
+        required: true
+        type: string
+      # 默认后台管理 IP 地址
+      WRT_IP:
+        required: true
+        type: string
+      # 默认后台密码说明（仅用于 Release 文本提示）
+      WRT_PW:
+        required: true
+        type: string
+      # 上游源码 Git 仓库完整地址
+      WRT_REPO:
+        required: true
+        type: string
+      # 上游源码分支名（如 owrt）
+      WRT_BRANCH:
+        required: true
+        type: string
+      # 上游源码标识（格式：owner/repo）
+      WRT_SOURCE:
+        required: true
+        type: string
+      # 面板临时追加的 Kconfig 插件项（可选）
+      WRT_PACKAGE:
+        required: false
+        type: string
+      # 仅生成并导出 .config 配置文件，跳过实际编译（用于快速核验配置）
+      WRT_TEST:
+        required: false
+        default: false
+        type: boolean
+
+# 将传入参数映射为全局环境变量，供后续 Shell 脚本直接读取
+env:
+  GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
+  WRT_CONFIG: ${{inputs.WRT_CONFIG}}
+  WRT_FMT: ${{inputs.WRT_FMT}}
+  WRT_DEVICE: ${{inputs.WRT_DEVICE}}
+  WRT_MIRROR_DIR: ${{inputs.WRT_MIRROR_DIR}}
+  WRT_MIRROR_URL: ${{inputs.WRT_MIRROR_URL}}
+  WRT_THEME: ${{inputs.WRT_THEME}}
+  WRT_NAME: ${{inputs.WRT_NAME}}
+  WRT_SSID: ${{inputs.WRT_SSID}}
+  WRT_WORD: ${{inputs.WRT_WORD}}
+  WRT_IP: ${{inputs.WRT_IP}}
+  WRT_PW: ${{inputs.WRT_PW}}
+  WRT_REPO: ${{inputs.WRT_REPO}}
+  WRT_BRANCH: ${{inputs.WRT_BRANCH}}
+  WRT_SOURCE: ${{inputs.WRT_SOURCE}}
+  WRT_PACKAGE: ${{inputs.WRT_PACKAGE}}
+  WRT_TEST: ${{inputs.WRT_TEST}}
+
+jobs:
+  core:
+    name: ${{inputs.WRT_SOURCE}} (${{inputs.WRT_FMT}})
+    runs-on: ubuntu-latest
+    outputs:
+      cache_prefix: ${{steps.initialize-values.outputs.cache_prefix}}
+      cache_key: ${{steps.clone-code.outputs.cache_key}}
+    steps:
+      # 1. 检出当前云编译配置仓库
+      - name: Checkout Projects
+        uses: actions/checkout@main
+
+      # 2. 初始化 Ubuntu 编译环境：安装编译依赖包、设置东八区时区，并将 /mnt 大空间挂载至 ./wrt
+      - name: Initialization Environment
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get -yqq purge firefox
+          sudo apt-get -yqq update
+          sudo apt-get -yqq full-upgrade
+          sudo apt-get -yqq autoremove --purge
+          sudo apt-get -yqq autoclean
+          sudo apt-get -yqq clean
+
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential bzip2 ca-certificates ccache clang \
+            cmake cpio curl device-tree-compiler dos2unix file flex \
+            g++-multilib gawk gcc-multilib genisoimage gettext git jq \
+            libbpf-dev libclang-dev libdw-dev libelf-dev libfuse-dev libncurses-dev libssl-dev lld \
+            llvm ninja-build patch perl pkgconf python3 python3-cryptography \
+            python3-dev python3-netifaces python3-packaging python3-pyelftools python3-setuptools \
+            qemu-utils rsync swig unzip wget xz-utils zlib1g-dev zstd
+
+          sudo timedatectl set-timezone "Asia/Shanghai"
+
+          sudo mkdir -p /mnt/build_wrt
+          sudo chown $USER:$USER /mnt/build_wrt
+          sudo ln -s /mnt/build_wrt $GITHUB_WORKSPACE/wrt
+
+      # 3. 解析目标平台架构、区分 IPK/APK 独立缓存前缀，并生成构建时间戳
+      - name: Initialization Values
+        id: initialize-values
+        run: |
+          WRT_TARGET=$(grep -m 1 -oP '^CONFIG_TARGET_\K[^=_]+(?=\=y)' "./Config/$WRT_CONFIG.txt")
+          WRT_SUBTARGET=$(grep -m 1 -oP "^CONFIG_TARGET_${WRT_TARGET}_\K[^=_]+(?=\=y)" "./Config/$WRT_CONFIG.txt")
+          WRT_FMT_UPPER=${WRT_FMT^^}
+          WRT_FMT_LOWER=${WRT_FMT,,}
+          WRT_CACHE_SOURCE=${WRT_SOURCE//\//-}
+          WRT_CACHE_BRANCH=${WRT_BRANCH//\//-}
+          WRT_CACHE_TARGET="$WRT_TARGET-$WRT_SUBTARGET-$WRT_FMT_LOWER"
+          WRT_CACHE_PREFIX="wrt-$WRT_CACHE_SOURCE-$WRT_CACHE_BRANCH-$WRT_CACHE_TARGET"
+          WRT_WIFI=$(grep -oE 'WIFI-(YES|NO)$' <<< "${WRT_CONFIG^^}" || true); WRT_WIFI=${WRT_WIFI:-none}
+          if [[ "$WRT_WIFI" == "WIFI-NO" ]]; then
+            WRT_WIFI_INFO="无（纯有线路由器，已裁剪无线驱动释放内存）"
+          else
+            WRT_WIFI_INFO="${WRT_SSID}-2G / ${WRT_SSID}-5G（密码：${WRT_WORD}，国家码：CN）"
+          fi
+
+          {
+            echo "WRT_FMT=$WRT_FMT_UPPER"
+            echo "WRT_FMT_LOWER=$WRT_FMT_LOWER"
+            echo "WRT_INFO=${WRT_SOURCE%%/*}"
+            echo "WRT_MARK=${GITHUB_REPOSITORY%%/*}"
+            echo "WRT_DATE=$(TZ=UTC-8 date +"%y.%m.%d-%H.%M.%S")"
+            echo "WRT_CACHE_PREFIX=$WRT_CACHE_PREFIX"
+            echo "WRT_CACHE_TARGET=$WRT_CACHE_TARGET"
+            echo "WRT_SUBTARGET=$WRT_SUBTARGET"
+            echo "WRT_TARGET=$WRT_TARGET"
+            echo "WRT_WIFI=$WRT_WIFI"
+            echo "WRT_WIFI_INFO=$WRT_WIFI_INFO"
+            echo "WRT_KVER=none"
+            echo "WRT_LIST=none"
+            echo "WRT_MODS=none"
+          } >> "$GITHUB_ENV"
+          echo "cache_prefix=$WRT_CACHE_PREFIX" >> "$GITHUB_OUTPUT"
+
+      # 4. 克隆上游 ImmortalWrt 源码，并剔除海外 GitHub Runner 访问缓慢的国内源码镜像源
+      - name: Clone Code
+        id: clone-code
+        run: |
+          git clone --depth=1 --single-branch --branch $WRT_BRANCH $WRT_REPO ./wrt/
+
+          cd ./wrt/
+          WRT_FULL_HASH=$(git rev-parse HEAD)
+          WRT_HASH=$(git log -1 --pretty=format:'%h')
+          echo "WRT_HASH=$WRT_HASH" >> $GITHUB_ENV
+          echo "WRT_CACHE_KEY=$WRT_CACHE_PREFIX-$WRT_FULL_HASH" >> $GITHUB_ENV
+          echo "cache_key=$WRT_CACHE_PREFIX-$WRT_FULL_HASH" >> "$GITHUB_OUTPUT"
+
+          # GitHub Actions 位于海外机房，移除国内下载镜像源以提升 make download 成功率与速度
+          PROJECT_MIRRORS_FILE="./scripts/projectsmirrors.json"
+          if [ -f "$PROJECT_MIRRORS_FILE" ]; then
+            jq -e --tab 'del(.[][] | select(test(".cn/|tencent|aliyun")))' \
+              "$PROJECT_MIRRORS_FILE" > "$PROJECT_MIRRORS_FILE.tmp"
+            mv -- "$PROJECT_MIRRORS_FILE.tmp" "$PROJECT_MIRRORS_FILE"
+          fi
+
+      # 5. 统一修正本地脚本与配置文件的换行符 (CRLF -> LF) 及可执行权限
+      - name: Check Scripts
+        run: |
+          find ./ -maxdepth 3 -type f -iregex ".*\(txt\|sh\)$" -exec dos2unix {} \; -exec chmod +x {} \;
+
+      # 6. 恢复历史编译缓存（.ccache、host 工具链与交叉编译 toolchain）
+      - name: Restore Build Cache
+        id: cache-restore
+        if: ${{ !inputs.WRT_TEST }}
+        uses: actions/cache/restore@main
+        with:
+          key: ${{env.WRT_CACHE_KEY}}
+          restore-keys: ${{env.WRT_CACHE_PREFIX}}-
+          path: |
+            ./wrt/.ccache
+            ./wrt/staging_dir/host*
+            ./wrt/staging_dir/tool*
+
+      # 7. 刷新恢复缓存中的 stamp 时间戳，防止 OpenWrt 误判交叉工具链过期而重新编译
+      - name: Prepare Restored Build Cache
+        if: ${{ !inputs.WRT_TEST && steps.cache-restore.outputs.cache-matched-key != '' }}
+        run: |
+          find "./wrt/staging_dir" -type d -name "stamp" -not -path "*target*" | while read -r DIR; do
+            find "$DIR" -type f -exec touch {} +
+          done
+          mkdir -p ./wrt/tmp
+          echo "1" > ./wrt/tmp/.build
+          echo "restored build cache: ${{steps.cache-restore.outputs.cache-matched-key}}"
+
+      # 8. 更新并安装全部官方 Feeds 软件包索引
+      - name: Update Feeds
+        run: |
+          cd ./wrt/
+
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      # 9. 拉取自定义第三方插件、执行源码级兼容性/界面修补，并优化 i2c-tools 编译依赖
+      - name: Custom Packages
+        run: |
+          cd ./wrt/
+
+          $GITHUB_WORKSPACE/Scripts/Packages.sh
+          $GITHUB_WORKSPACE/Scripts/Handles.sh
+          $GITHUB_WORKSPACE/.github/scripts/prepare-i2c-tools.sh
+
+      # 10. 合并 Kconfig 配置文件、应用系统默认设置、配置宿主 Go/Python/LLVM 加速，并在 defconfig 后注入镜像源
+      - name: Custom Settings
+        run: |
+          cd ./wrt/
+
+          if [[ "${WRT_CONFIG,,}" == *"test"* ]]; then
+            cat $GITHUB_WORKSPACE/Config/$WRT_CONFIG.txt >> .config
+          else
+            cat $GITHUB_WORKSPACE/Config/$WRT_CONFIG.txt $GITHUB_WORKSPACE/Config/GENERAL.txt >> .config
+          fi
+
+          $GITHUB_WORKSPACE/Scripts/Settings.sh
+          $GITHUB_WORKSPACE/.github/scripts/prepare-build-host.sh
+
+          make defconfig -j$(nproc) && make clean -j$(nproc)
+
+          # 在 defconfig 解析完最终软件包架构后，注入自建镜像源占位配置与 set-mirror 工具
+          $GITHUB_WORKSPACE/Scripts/Settings.sh --post-defconfig
+
+      # 11. 挂载 Runner 预装的 Rust 交叉工具链，跳过漫长的 host-rust 源码编译
+      - name: Prepare Rust Toolchain
+        if: ${{ !inputs.WRT_TEST }}
+        run: |
+          cd ./wrt/
+
+          $GITHUB_WORKSPACE/.github/scripts/prepare-rust.sh
+
+      # 12. 多线程预下载全部软件包源码包
+      - name: Download Packages
+        if: ${{ !inputs.WRT_TEST }}
+        run: |
+          cd ./wrt/
+
+          make download -j$(nproc)
+
+      # 13. 多核并行编译固件与全部 =m 扩展包；若并行偶发失败则自动回退至单线程输出详细日志定位报错，最后生成包索引
+      - name: Compile Firmware
+        if: ${{ !inputs.WRT_TEST }}
+        run: |
+          cd ./wrt/
+
+          mkdir -p $GITHUB_WORKSPACE/build-reports
+          make -j$(nproc) BUILD_TIME_LOG="$GITHUB_WORKSPACE/build-reports/parallel.tsv" || \
+            make -j1 V=s BUILD_TIME_LOG="$GITHUB_WORKSPACE/build-reports/serial.tsv"
+          make package/index V=s
+
+      # 14. 收集编译耗时排行、ccache 命中率及工具链快照（无论成功或失败均执行，便于排障）
+      - name: Collect Build Reports
+        if: ${{ !inputs.WRT_TEST && always() }}
+        continue-on-error: true
+        run: |
+          cd ./wrt/
+
+          $GITHUB_WORKSPACE/.github/scripts/collect-build-reports.sh
+
+      # 15. 上传编译诊断报告至 Actions Artifacts（保留 7 天）
+      - name: Upload Build Reports
+        if: ${{ !inputs.WRT_TEST && always() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-reports-${{env.WRT_CONFIG}}-${{env.WRT_FMT}}-${{env.WRT_INFO}}-${{github.run_attempt}}
+          path: ./build-reports/
+          retention-days: 7
+
+      # 16. 当底包源码有更新（未精确命中当前 Commit 缓存）且编译成功时，保存新一代编译缓存
+      - name: Save Build Cache
+        if: ${{ !inputs.WRT_TEST && success() && steps.cache-restore.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@main
+        with:
+          key: ${{env.WRT_CACHE_KEY}}
+          path: |
+            ./wrt/.ccache
+            ./wrt/staging_dir/host*
+            ./wrt/staging_dir/tool*
+
+      # 17. 打印云端编译机 CPU 规格与磁盘占用概况
+      - name: Machine Information
+        run: |
+          cd ./wrt/
+
+          echo "======================="
+          lscpu | grep -E "name|Core|Thread"
+          echo "======================="
+          df -h
+          echo "======================="
+          du -h --max-depth=1
+          echo "======================="
+
+      # 18. 整理固件镜像与 snapshots/ 层级自建源全量包压缩包，准备发布至 GitHub Releases
+      - name: Package Firmware
+        run: |
+          cd ./wrt/ && mkdir -p ./upload/
+          cp -f ./.config ./upload/Config-"$WRT_CONFIG"-"$WRT_FMT"-"$WRT_DEVICE"-"$WRT_NAME"-"$WRT_DATE".txt
+
+          if [[ "$WRT_TEST" != 'true' ]]; then
+            WRT_KVER=$(find ./bin/targets/ -type f -name "*.manifest" -exec grep -oP '^kernel - \K[\d\.]+' {} \; | head -1)
+            WRT_LIST=$(find ./bin/targets/ -type f -name "*.manifest" -exec grep -oP '^luci-(app|theme)[^ ]*' {} \; | sort -u | tr '\n' ' ')
+            WRT_MODS=$(grep '^CONFIG_PACKAGE_luci-\(app\|theme\)[^=]*=m$' ./.config | sed 's/^CONFIG_PACKAGE_//g; s/=m$//g' | sort | tr '\n' ' ')
+            {
+              echo "WRT_KVER=$WRT_KVER"
+              echo "WRT_LIST=$WRT_LIST"
+              echo "WRT_MODS=$WRT_MODS"
+            } >> "$GITHUB_ENV"
+
+            # 复制固件镜像文件至 upload 目录（在文件名前附加 ipk-/apk- 标识，并将下划线 _ 统一替换为短横线 -）
+            for FILE in ./bin/targets/*/*/*; do
+              [ -f "$FILE" ] || continue
+              BASENAME=$(basename "$FILE")
+              case "$BASENAME" in
+                *.buildinfo|profiles.json) continue ;;
+                sha256sums)
+                  sed "s/\*immortalwrt-/*immortalwrt-${WRT_FMT_LOWER}-/g; s/_/-/g" "$FILE" > "./upload/${WRT_FMT_LOWER}-${BASENAME}"
+                  ;;
+                *.manifest)
+                  cp -f "$FILE" "./upload/${WRT_FMT_LOWER}-${BASENAME}"
+                  ;;
+                *)
+                  NEW_NAME=$(echo "$BASENAME" | sed "s/^immortalwrt-/immortalwrt-${WRT_FMT_LOWER}-/; s/_/-/g")
+                  cp -f "$FILE" "./upload/$NEW_NAME"
+                  ;;
+              esac
+            done
+
+            # 按自建镜像站 snapshots/ 目录结构整理内核模块包与全量插件包，实现服务端一步解压上线
+            STAGE_DIR="./mirror_stage/snapshots"
+            rm -rf ./mirror_stage
+            if [[ "$WRT_FMT" == "APK" ]]; then
+              TARGET_PKG_DEST="$STAGE_DIR/targets/$WRT_TARGET/$WRT_SUBTARGET/packages-apk"
+              ARCH_PKG_DEST="$STAGE_DIR/packages/$WRT_ARCH/$WRT_MIRROR_DIR/apk"
+            else
+              TARGET_PKG_DEST="$STAGE_DIR/targets/$WRT_TARGET/$WRT_SUBTARGET/packages"
+              ARCH_PKG_DEST="$STAGE_DIR/packages/$WRT_ARCH/$WRT_MIRROR_DIR"
+            fi
+
+            mkdir -p "$TARGET_PKG_DEST" "$ARCH_PKG_DEST"
+            if [ -d "./bin/targets/$WRT_TARGET/$WRT_SUBTARGET/packages" ]; then
+              cp -rf ./bin/targets/"$WRT_TARGET"/"$WRT_SUBTARGET"/packages/* "$TARGET_PKG_DEST"/
+            fi
+            if [ -d "./bin/packages/$WRT_ARCH" ]; then
+              cp -rf ./bin/packages/"$WRT_ARCH"/* "$ARCH_PKG_DEST"/
+            fi
+
+            tar -czf ./upload/immortalwrt-snapshots-"$WRT_FMT"-"$WRT_DEVICE"-"$WRT_NAME"-"$WRT_DATE".tar.gz -C ./mirror_stage snapshots/
+            rm -rf ./mirror_stage
+            make clean -j$(nproc)
+          fi
+
+      # 19. 自动创建 GitHub Release 并上传固件、配置清单与自建源整包压缩档
+      - name: Release Firmware
+        uses: softprops/action-gh-release@master
+        with:
+          tag_name: Immortalwrt-${{env.WRT_FMT}}-${{env.WRT_DEVICE}}-${{env.WRT_NAME}}-${{env.WRT_DATE}}
+          files: ./wrt/upload/*.*
+          body: |
+            这是 ${{env.WRT_DEVICE}} (8GB eMMC) 专属车载/车库 5G 定制固件包（包管理格式：${{env.WRT_FMT}}）！
+            带 MT7981B PPE + WED 无线硬件卸载 + SONiC FullCone + PWM 线性温控风扇 + QModem Next 5G 模组管理 + GPoint GPS 卫星定位！
+
+            源码：${{env.WRT_REPO}}
+            分支：${{env.WRT_BRANCH}}
+            提交：${{env.WRT_HASH}}
+
+            配置：${{env.WRT_CONFIG}}
+            格式：${{env.WRT_FMT}}
+            平台：${{env.WRT_TARGET}}/${{env.WRT_SUBTARGET}}
+
+            登录地址：${{env.WRT_IP}}
+            登录密码：${{env.WRT_PW}}
+            无线信息：${{env.WRT_WIFI_INFO}}
+
+            内核版本：${{env.WRT_KVER}}
+            固件已集成插件：${{env.WRT_LIST}}
+            已编译未集成的插件（已按 snapshots/ 目录结构打包）：${{env.WRT_MODS}}
+
+  # 缓存世代滚动清理任务：在新缓存保存成功后，自动删除同平台同格式下的旧 Commit 历史缓存，防止撑爆 GitHub 10GB 缓存配额
+  cache-rollover:
+    name: Roll cache generations (${{inputs.WRT_FMT}})
+    needs: core
+    if: ${{ !inputs.WRT_TEST && needs.core.result == 'success' }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: wrt-cache-rollover-${{github.ref}}-${{needs.core.outputs.cache_prefix}}
+      cancel-in-progress: false
+    env:
+      GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
+      GH_REPO: ${{github.repository}}
+      WRT_CACHE_PREFIX: ${{needs.core.outputs.cache_prefix}}
+      WRT_CACHE_KEY: ${{needs.core.outputs.cache_key}}
+    steps:
+      - name: Roll Build Cache
+        run: |
+          set -euo pipefail
+
+          # 确认本次构建对应的新缓存已成功落盘后再清理旧缓存，防止误删唯一可用缓存
+          CURRENT_CACHE_KEYS=$(gh cache list --repo "$GH_REPO" --key "$WRT_CACHE_KEY" --ref "$GITHUB_REF" --limit 100 --json key --jq '.[].key')
+          CURRENT_CACHE_FOUND=0
+          while IFS= read -r CACHE_KEY; do
+            if [ "$CACHE_KEY" = "$WRT_CACHE_KEY" ]; then
+              CURRENT_CACHE_FOUND=1
+              break
+            fi
+          done <<< "$CURRENT_CACHE_KEYS"
+
+          if [ "$CURRENT_CACHE_FOUND" -ne 1 ]; then
+            echo "skip cache rollover: current cache is not available yet"
+            exit 0
+          fi
+
+          # 遍历相同前缀（仅限同格式 IPK 或 APK 自身分区）的历史缓存，剔除旧版本缓存
+          gh cache list --repo "$GH_REPO" --key "$WRT_CACHE_PREFIX-" --ref "$GITHUB_REF" --limit 100 --json id,key --jq '.[] | [.id, .key] | @tsv' |
+            while IFS=$'\t' read -r CACHE_ID CACHE_KEY; do
+              [ -n "$CACHE_ID" ] || continue
+              [ "$CACHE_KEY" = "$WRT_CACHE_KEY" ] && continue
+              gh cache delete "$CACHE_ID" --repo "$GH_REPO" ||
+                echo "warning: failed to delete cache $CACHE_ID ($CACHE_KEY)"
+            done

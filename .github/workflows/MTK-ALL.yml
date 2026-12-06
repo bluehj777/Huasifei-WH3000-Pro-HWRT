@@ -1,0 +1,86 @@
+# ==============================================================================
+# 工作流名称：MTK-ALL（华思飞 WH3000 Pro 正式固件编译入口）
+# 作用说明：支持手动面板触发（可选 ipk / apk / both 双格式并行编译）或由 Auto-Clean 联动触发
+# ==============================================================================
+name: MTK-ALL
+
+# 触发条件
+on:
+  # 联动触发：当 Auto-Clean 清理旧版本工作流运行完成后自动触发（默认构建 IPK 格式）
+  workflow_run:
+    workflows: ["Auto-Clean"]
+    types:
+      - completed
+  # 手动触发：支持在 GitHub Actions 页面交互式选择包格式与附加参数
+  workflow_dispatch:
+    inputs:
+      PKG_FMT:
+        description: '选择固件包管理器格式（ipk / apk / both 同时并行出两种固件）'
+        default: 'ipk'
+        required: true
+        type: choice
+        options:
+          - ipk
+          - apk
+          - both
+      PACKAGE:
+        description: '手动调整插件包，多个请用\n符号隔开。'
+        required: false
+        type: string
+      TEST:
+        description: '仅输出配置文件，不编译固件。'
+        default: false
+        required: false
+        type: boolean
+
+# 赋予读写权限（用于发布 GitHub Releases 与管理 Actions 缓存）
+permissions: write-all
+
+# 编译任务矩阵
+jobs:
+  config:
+    name: ${{matrix.CONFIG}}-${{matrix.FMT}}
+    strategy:
+      # 某一种格式失败时不取消另一种正在并行编译的格式
+      fail-fast: false
+      matrix:
+        CONFIG: [MEDIATEK-WIFI-YES]
+        SOURCE: [VIKINGYFY/immortalwrt]
+        BRANCH: [owrt]
+        FMT: ${{ inputs.PKG_FMT == 'both' && fromJSON('["IPK", "APK"]') || inputs.PKG_FMT == 'apk' && fromJSON('["APK"]') || fromJSON('["IPK"]') }}
+
+    # 调用公用编译核心 WRT-CORE.yml
+    uses: ./.github/workflows/WRT-CORE.yml
+    with:
+      # 编译配置
+      WRT_CONFIG: ${{matrix.CONFIG}}
+      # 包管理格式 (IPK / APK)
+      WRT_FMT: ${{matrix.FMT}}
+      # 设备标识
+      WRT_DEVICE: Huasifei_WH3000-Pro
+      # 自建软件源机型目录名
+      WRT_MIRROR_DIR: huasifei-pro
+      # 自建软件源根地址（默认使用占位域名，刷机后通过 set-mirror 命令替换真实域名）
+      WRT_MIRROR_URL: https://xxx.xxxx.xxx/mirror/open/Immortalwrt/snapshots
+      # 默认主题
+      WRT_THEME: argon
+      # 默认主机名
+      WRT_NAME: HWRT
+      # 默认 WIFI 名称前缀（实际自动生成 HWRT-2G 与 HWRT-5G）
+      WRT_SSID: HWRT
+      # 默认 WIFI 密码
+      WRT_WORD: 12345678
+      # 默认后台管理 IP 地址
+      WRT_IP: 192.168.88.1
+      # 默认密码，仅作提示，修改无用
+      WRT_PW: 无
+      # 源码链接
+      WRT_REPO: https://github.com/${{matrix.SOURCE}}.git
+      # 源码分支
+      WRT_BRANCH: ${{matrix.BRANCH}}
+      # 源码名称
+      WRT_SOURCE: ${{matrix.SOURCE}}
+      # 插件调整
+      WRT_PACKAGE: ${{inputs.PACKAGE}}
+      # 仅输出配置文件
+      WRT_TEST: ${{inputs.TEST || false}}

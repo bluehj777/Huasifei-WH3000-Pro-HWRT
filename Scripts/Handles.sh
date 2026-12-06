@@ -1,0 +1,442 @@
+#!/bin/bash
+# ==============================================================================
+# 脚本名称：Handles.sh
+# 作用说明：在 feeds 安装与自定义包拉取完成后、make defconfig 之前执行源码级修补（当前目录：./wrt/）
+# 涵盖内容：
+#   - 100% 继承母版 15 项通用修补（IPK 冲突修复、Tailscale 防断流、Argon 美化、重启一级菜单等）
+#   - 新增华思飞 WH3000 Pro 专属 4 项修补：PWM 温控风扇移至系统菜单并默认启用、QModem 板级通配符修复、
+#     移远 GPS 快捷 AT 指令注入、GPoint 跨品牌通用串口解锁与全套简体中文汉化
+# ==============================================================================
+
+FEEDS_PATH="./feeds"
+PACKAGE_PATH="./package"
+
+# 通用修补包装函数：FIX <修补项名称> <守卫文件或目录路径> <修补命令...>
+# 当守卫路径存在时才执行修补；若个别修补失败仅打印提示，不中断整体固件编译流程
+FIX() {
+	local NAME=$1
+	local GUARD=$2
+	shift 2
+
+	[ -d "$GUARD" ] || [ -f "$GUARD" ] || return 0
+
+	echo " "
+	if "$@"; then
+		echo "$NAME has been fixed!"
+	else
+		echo "$NAME fix failed; continuing!"
+	fi
+}
+
+# 1. 修复上游 owrt 分支中 kmod-nft-bridge 与 kmod-nf-conntrack-bridge 重复打包 nf_conntrack_bridge.ko 的问题
+# 背景：上游将 nf_conntrack_bridge.ko 拆分为独立的 kmod-nf-conntrack-bridge，但未同步移除 include/netfilter.mk 中 NFT_BRIDGE 的旧条目，
+#       导致 IPK (opkg) 安装根文件系统时触发 check_data_file_clashes 文件归属冲突报错。
+# 方案：移除 NFT_BRIDGE 中的重复模块条目，并让 kmod-nft-bridge 显式依赖 +kmod-nf-conntrack-bridge，兼顾无冲突打包与完整功能。
+FIX_NFT_BRIDGE_CLASH() {
+	local INC_NF_MK="./include/netfilter.mk"
+	local PKG_NF_MK="./package/kernel/linux/modules/netfilter.mk"
+
+	sed -i '/call nf_add,NFT_BRIDGE,CONFIG_NF_CONNTRACK_BRIDGE,/d' "$INC_NF_MK"
+	sed -i '/^define KernelPackage\/nft-bridge$/,/^endef$/s/^[[:space:]]*DEPENDS:=+kmod-nft-core$/  DEPENDS:=+kmod-nft-core +kmod-nf-conntrack-bridge/' "$PKG_NF_MK"
+
+	! grep -Fq "call nf_add,NFT_BRIDGE,CONFIG_NF_CONNTRACK_BRIDGE," "$INC_NF_MK" && \
+		grep -A 6 "^define KernelPackage/nft-bridge$" "$PKG_NF_MK" | grep -Fq "+kmod-nf-conntrack-bridge"
+}
+if [ -f "./package/kernel/linux/modules/netfilter.mk" ] && grep -Fq "define KernelPackage/nf-conntrack-bridge" "./package/kernel/linux/modules/netfilter.mk"; then
+	FIX "nft-bridge-clash" "./include/netfilter.mk" FIX_NFT_BRIDGE_CLASH
+fi
+
+# 2. 关闭 GnuTLS 的 TPM2 自动探测，避免宿主环境检测到 TSS2 库而引入未声明依赖导致编译失败
+GNUTLS_FILE="$FEEDS_PATH/packages/libs/gnutls/Makefile"
+if [ -f "$GNUTLS_FILE" ] && ! grep -Fq -- '--without-tpm2' "$GNUTLS_FILE"; then
+	FIX "gnutls" "$GNUTLS_FILE" sed -i '/package.mk/a CONFIGURE_ARGS += --without-tpm2' "$GNUTLS_FILE"
+fi
+
+# 3. 保持 Argon 主题原生默认蓝紫色 (#5e72e4)，仅将默认登录背景图替换为自带的纯透明/空白背景
+ARGON_BG_FILE=$(find "$PACKAGE_PATH" -type f -path "*/luci-theme-argon/htdocs/luci-static/argon/img/bg.webp" | head -1)
+if [ -n "$ARGON_BG_FILE" ] && [ -f "$ARGON_BG_FILE" ]; then
+	ARGON_DIR=$(dirname "$ARGON_BG_FILE")
+	if [ -f "$ARGON_DIR/blank.png" ]; then
+		FIX "theme-argon-bg" "$ARGON_BG_FILE" cp -f "$ARGON_DIR/blank.png" "$ARGON_BG_FILE"
+	fi
+fi
+
+# 4. 将 WOL Ultra 从独立的“管控(control)”一级菜单移回“服务(services)”菜单下
+# 目的：保持左侧一级导航栏整洁，避免多余一级菜单
+WOLULTRA_MENU=$(find "$PACKAGE_PATH" -type f -path "*/luci-app-wolultra/root/usr/share/luci/menu.d/luci-app-wolultra.json" | head -1)
+FIX_WOLULTRA_MENU() {
+	jq 'del(."admin/control") | ."admin/services/wolultra" = ."admin/control/wolultra" | del(."admin/control/wolultra")' \
+		"$WOLULTRA_MENU" > "${WOLULTRA_MENU}.tmp" && mv -f "${WOLULTRA_MENU}.tmp" "$WOLULTRA_MENU"
+	jq -e 'has("admin/services/wolultra") and (has("admin/control") | not)' "$WOLULTRA_MENU" >/dev/null
+}
+if [ -n "$WOLULTRA_MENU" ]; then
+	FIX "wolultra-menu" "$WOLULTRA_MENU" FIX_WOLULTRA_MENU
+fi
+
+# 5. 修改 natmapt 菜单位置：从“网络(network)”移至“服务(services)”（同步上游 VIKINGYFY 规范）
+NATMAPT_FILE="$PACKAGE_PATH/luci-app-natmapt/root/usr/share/luci/menu.d/luci-app-natmap.json"
+FIX "natmapt" "$NATMAPT_FILE" sed -i "s/network/services/g" "$NATMAPT_FILE"
+
+# 6. 修复 Tailscale 启动时强行设置 net.ipv4.conf.all.src_valid_mark=1 导致局域网透明代理/科学上网分流失效的已知问题（tailscale#19860）
+# 原理：在默认 UCI 配置中开启 disable_src_valid_mark='1'，并在 procd 启动脚本中注入官方环境变量 TS_DEBUG_DISABLE_SRC_VALID_MARK=1
+FIX_TAILSCALE_SRC_VALID_MARK() {
+	local TS_INIT="$FEEDS_PATH/packages/net/tailscale/files/tailscale.init"
+	local TS_CONF="$FEEDS_PATH/packages/net/tailscale/files/tailscale.conf"
+
+	if [ -f "$TS_CONF" ] && ! grep -Fq "disable_src_valid_mark" "$TS_CONF"; then
+		printf "\n\toption disable_src_valid_mark '1'\n" >> "$TS_CONF"
+	fi
+
+	if [ -f "$TS_INIT" ] && ! grep -Fq "TS_DEBUG_DISABLE_SRC_VALID_MARK" "$TS_INIT"; then
+		sed -i '/config_get fw_mode/a \  local disable_src_valid_mark\n  config_get_bool disable_src_valid_mark "settings" disable_src_valid_mark 1' "$TS_INIT"
+		sed -i '/procd_append_param env TS_NO_LOGS_NO_SUPPORT=true/a \  [ "$disable_src_valid_mark" = "1" ] \&\& procd_append_param env TS_DEBUG_DISABLE_SRC_VALID_MARK=1' "$TS_INIT"
+	fi
+	sh -n "$TS_INIT"
+}
+FIX "tailscale-src-valid-mark" "$FEEDS_PATH/packages/net/tailscale/files/tailscale.init" FIX_TAILSCALE_SRC_VALID_MARK
+
+# 7. 修复 LuCI DDNS 概览页面日志文本框无法纵向滚动查看的问题
+DDNS_OVERVIEW_FILE=$(find "$PACKAGE_PATH" "$FEEDS_PATH/luci/" -type f -path "*/luci-app-ddns/htdocs/luci-static/resources/view/ddns/overview.js" 2>/dev/null | head -1)
+if [ -n "$DDNS_OVERVIEW_FILE" ]; then
+	FIX "ddns-log-scroll" "$DDNS_OVERVIEW_FILE" sed -i "s/'textarea', { 'style': 'width:100%;/'textarea', { 'style': 'width:100%; overflow-y:auto;/" "$DDNS_OVERVIEW_FILE"
+fi
+
+# 8. 将“重启(Reboot)”从“系统”子菜单提级至左侧一级主菜单，并排在“退出(order:999)”正上方(order:990)
+# 同时为 Argon 主题侧栏补齐一级菜单项 Reboot 的图标样式，且标记 firstchild_ineligible 防止默认跳转至重启页
+SYS_MENU_FILE="$FEEDS_PATH/luci/modules/luci-mod-system/root/usr/share/luci/menu.d/luci-mod-system.json"
+FIX_REBOOT_MENU() {
+	jq '."admin/reboot" = (."admin/system/reboot" + {"order": 990, "firstchild_ineligible": true}) | del(."admin/system/reboot")' \
+		"$SYS_MENU_FILE" > "${SYS_MENU_FILE}.tmp" && mv -f "${SYS_MENU_FILE}.tmp" "$SYS_MENU_FILE"
+	jq -e 'has("admin/reboot") and (has("admin/system/reboot") | not)' "$SYS_MENU_FILE" >/dev/null
+
+	local ARGON_CSS
+	ARGON_CSS=$(find "$PACKAGE_PATH" -type f -path "*/luci-theme-argon/htdocs/luci-static/argon/css/cascade.css" 2>/dev/null | head -1)
+	if [ -n "$ARGON_CSS" ] && ! grep -Fq 'data-title="Reboot"' "$ARGON_CSS"; then
+		cat << 'EOF' >> "$ARGON_CSS"
+
+/* 一级主菜单“重启”项专属图标与醒目配色 */
+.main .main-left .nav li a[data-title="Reboot"]::before,
+.main .main-left .nav li .food[data-title="Reboot"]::before {
+  content: "\e912";
+  color: #f5365c;
+}
+EOF
+	fi
+}
+FIX "reboot-top-menu" "$SYS_MENU_FILE" FIX_REBOOT_MENU
+
+# 9. 将“系统 -> 终端 (ttyd)”默认设为不启动（option enable '0'），按需在网页勾选启用，提升安全性
+TTYD_CONF="$FEEDS_PATH/packages/utils/ttyd/files/ttyd.config"
+FIX_TTYD_DISABLE() {
+	if ! grep -Eq "option[[:space:]]+enable" "$TTYD_CONF"; then
+		sed -i "/^config ttyd/a \\\toption enable '0'" "$TTYD_CONF"
+	else
+		sed -i "s/option enable.*/option enable '0'/" "$TTYD_CONF"
+	fi
+	grep -Eq "option enable '0'" "$TTYD_CONF"
+}
+FIX "ttyd-default-disable" "$TTYD_CONF" FIX_TTYD_DISABLE
+
+# 10. 精简 HomeProxy“服务状态”页连通性测试列表：仅保留“百度”和“Google”两项
+HP_STATUS_JS=$(find "$PACKAGE_PATH" -type f -path "*/luci-app-homeproxy/htdocs/luci-static/resources/view/homeproxy/status.js" 2>/dev/null | head -1)
+FIX_HOMEPROXY_TEST_SITES() {
+	sed -i "/type: 'bilibili'/d; /type: 'jd'/d; /type: 'github'/d; /type: 'youtube'/d" "$HP_STATUS_JS"
+	grep -Fq "type: 'baidu'" "$HP_STATUS_JS" && grep -Fq "type: 'google'" "$HP_STATUS_JS" && ! grep -Fq "type: 'bilibili'" "$HP_STATUS_JS"
+}
+if [ -n "$HP_STATUS_JS" ]; then
+	FIX "homeproxy-test-sites" "$HP_STATUS_JS" FIX_HOMEPROXY_TEST_SITES
+fi
+
+# 11. 默认取消勾选 DNS“重绑定保护”(rebind_protection=0)，避免解析企业/内网私网 IP 域名时被丢弃
+DHCP_CONF="./package/network/services/dnsmasq/files/dhcp.conf"
+FIX "dns-rebind-off" "$DHCP_CONF" sed -i "s/option rebind_protection[[:space:]]\+1/option rebind_protection 0/" "$DHCP_CONF"
+
+# 12. 将“网络 -> 网络诊断”中的默认测试地址（Ping / 路由追踪 / DNS 查询）统一改为 www.baidu.com
+DIAG_JS="$FEEDS_PATH/luci/modules/luci-mod-network/htdocs/luci-static/resources/view/network/diagnostics.js"
+FIX "network-diag-baidu" "$DIAG_JS" sed -i "s/'openwrt\.org'/'www.baidu.com'/g" "$DIAG_JS"
+
+# 13. 默认启用 UPnP IGD & PCP/NAT-PMP 服务，并将通告上下行速率置 0（自动读取真实 WAN 速率），一套配置通吃公网与大内网拨号
+UPNP_CONF=$(find "$PACKAGE_PATH" "$FEEDS_PATH/packages/" -type f -path "*/miniupnpd/files/upnpd.config" 2>/dev/null | head -1)
+FIX_UPNP_DEFAULTS() {
+	sed -i \
+		-e 's/option enabled[[:space:]]\+0/option enabled\t\t1/' \
+		-e 's/option download[[:space:]]\+[0-9]\+/option download\t\t0/' \
+		-e 's/option upload[[:space:]]\+[0-9]\+/option upload\t\t0/' \
+		"$UPNP_CONF"
+	grep -Eq 'option enabled[[:space:]]+1' "$UPNP_CONF" && grep -Eq 'option download[[:space:]]+0' "$UPNP_CONF"
+}
+if [ -n "$UPNP_CONF" ]; then
+	FIX "upnp-defaults" "$UPNP_CONF" FIX_UPNP_DEFAULTS
+fi
+
+# 14. 优化 frpc 菜单中英文名称：英文界面显示“frp Client”，中文界面显示“frp客户端”
+FRPC_MENU="$FEEDS_PATH/luci/applications/luci-app-frpc/root/usr/share/luci/menu.d/luci-app-frpc.json"
+FRPC_PO="$FEEDS_PATH/luci/applications/luci-app-frpc/po/zh_Hans/frpc.po"
+FIX_FRPC_MENU_NAME() {
+	jq '."admin/services/frp".title = "frp Client"' "$FRPC_MENU" > "${FRPC_MENU}.tmp" && mv -f "${FRPC_MENU}.tmp" "$FRPC_MENU"
+	jq -e '."admin/services/frp".title == "frp Client"' "$FRPC_MENU" >/dev/null
+	if [ -f "$FRPC_PO" ] && ! grep -Fq 'msgid "frp Client"' "$FRPC_PO"; then
+		printf '\nmsgid "frp Client"\nmsgstr "frp客户端"\n' >> "$FRPC_PO"
+	fi
+}
+FIX "frpc-menu-name" "$FRPC_MENU" FIX_FRPC_MENU_NAME
+
+# 15. 将 WOL Ultra 菜单的中文翻译由“超级网络唤醒”改为“网络唤醒”（英文 WOL Ultra 保持不变）
+WOLULTRA_PO=$(find "$PACKAGE_PATH" -type f -path "*/luci-app-wolultra/po/zh_Hans/wolultra.po" 2>/dev/null | head -1)
+if [ -n "$WOLULTRA_PO" ]; then
+	FIX "wolultra-zh-name" "$WOLULTRA_PO" sed -i 's/msgstr "超级网络唤醒"/msgstr "网络唤醒"/g' "$WOLULTRA_PO"
+fi
+
+# 16. 华思飞 WH3000 Pro 硬件 PWM 线性温控风扇定制：
+#     - 将 luci-app-fancontrol 菜单从“服务”移至“系统 -> 风扇控制 (admin/system/fancontrol)”
+#     - 在 fancontrol 打包安装阶段默认开启 option enabled '1'（沿用上游 45°C 起转、85°C 满速、自动探测 pwmfan 参数）
+FAN_MENU="$FEEDS_PATH/luci/applications/luci-app-fancontrol/root/usr/share/luci/menu.d/luci-app-fancontrol.json"
+FAN_MAKEFILE="$FEEDS_PATH/packages/utils/fancontrol/Makefile"
+FIX_FANCONTROL() {
+	if [ -f "$FAN_MENU" ] && jq -e 'has("admin/services/fancontrol")' "$FAN_MENU" >/dev/null; then
+		jq '."admin/system/fancontrol" = ."admin/services/fancontrol" | del(."admin/services/fancontrol")' \
+			"$FAN_MENU" > "${FAN_MENU}.tmp" && mv -f "${FAN_MENU}.tmp" "$FAN_MENU"
+	fi
+	jq -e 'has("admin/system/fancontrol") and (has("admin/services/fancontrol") | not)' "$FAN_MENU" >/dev/null
+
+	if [ -f "$FAN_MAKEFILE" ] && ! grep -Fq "option enabled '1'" "$FAN_MAKEFILE"; then
+		# shellcheck disable=SC2016
+		sed -i '/fancontrol\.config \$(1)\/etc\/config\/fancontrol/a \\tsed -i "s/option enabled '\''0'\''/option enabled '\''1'\''/" $(1)/etc/config/fancontrol' "$FAN_MAKEFILE"
+	fi
+}
+FIX "fancontrol-system-menu" "$FAN_MENU" FIX_FANCONTROL
+
+# 17. 修复 QModem 板级文件 03_qmodem 未匹配 OpenWrt 25.12 新板名 huasifei,wh3000-pro-emmc 的问题
+# 目的：开机自动绑定内部 M.2 USB 3.0 槽位 (2-1.4) 与硬件断电复位脚 (gpio modem_power)，支持任意品牌 5G 模组网页一键硬重启
+QMODEM_BOARD=$(find "$PACKAGE_PATH" -type f -path "*/qmodem/files/etc/board.d/03_qmodem" 2>/dev/null | head -1)
+if [ -n "$QMODEM_BOARD" ]; then
+	FIX "qmodem-wh3000-pro-board" "$QMODEM_BOARD" sed -i 's/^huasifei,wh3000-pro)$/huasifei,wh3000-pro*)/' "$QMODEM_BOARD"
+fi
+
+# 18. 为 QModem 中文快捷 AT 指令库补充移远 5G 模组 GPS 卫星定位控制指令（支持开启、关闭与上电自动启动 GPS）
+QMODEM_AT_ZH=$(find "$PACKAGE_PATH" -type f -path "*/qmodem/files/usr/share/qmodem/at_commands_zh.json" 2>/dev/null | head -1)
+FIX_QMODEM_GPS_AT() {
+	jq '
+		def gps_cmds: [
+			{"开启GPS定位 > AT+QGPS=1": "AT+QGPS=1"},
+			{"开启上电自动GPS（断电记忆） > AT+QGPSCFG=\"autogps\",1": "AT+QGPSCFG=\"autogps\",1"},
+			{"查询上电自动GPS状态 > AT+QGPSCFG=\"autogps\"": "AT+QGPSCFG=\"autogps\""},
+			{"关闭GPS定位 > AT+QGPSEND": "AT+QGPSEND"}
+		];
+		if (.quectel.qualcomm | map(values[]) | index("AT+QGPS=1")) == null then
+			.quectel.qualcomm += gps_cmds
+		else . end |
+		if (.quectel.general | map(values[]) | index("AT+QGPS=1")) == null then
+			.quectel.general += gps_cmds
+		else . end
+	' "$QMODEM_AT_ZH" > "${QMODEM_AT_ZH}.tmp" && mv -f "${QMODEM_AT_ZH}.tmp" "$QMODEM_AT_ZH"
+	jq -e '.quectel.qualcomm | map(values[]) | index("AT+QGPS=1") != null' "$QMODEM_AT_ZH" >/dev/null
+}
+if [ -n "$QMODEM_AT_ZH" ]; then
+	FIX "qmodem-quectel-gps-at" "$QMODEM_AT_ZH" FIX_QMODEM_GPS_AT
+fi
+
+# 19. 深度优化 GPoint GPS 卫星定位插件：
+#     - 解除 VID:PID 硬编码白名单并补齐展锐/广和通常见 5G 模组，永久开放“通用 NMEA / GPSD 设备”与全串口列表，适配未来更换任意 5G 模组
+#     - 默认时区设为东八区 (Etc/GMT-8)，并将 OpenLayers 地图静态资源切换为国内更稳定的 unpkg 源
+#     - 内置完整简体中文翻译包，菜单显示为“服务 -> GPS 定位”
+GPOINT_DIR=$(find "$PACKAGE_PATH" -maxdepth 3 -type d -name "luci-app-gpoint" 2>/dev/null | head -1)
+FIX_GPOINT_ENHANCE() {
+	local CBI_FILE="$GPOINT_DIR/luasrc/model/cbi/gpoint/gpoint.lua"
+	local CFG_FILE="$GPOINT_DIR/root/usr/share/gpoint/lib/config.lua"
+	local VIEW_FILE="$GPOINT_DIR/luasrc/view/gpoint/overview.htm"
+	local PO_DIR="$GPOINT_DIR/po/zh_Hans"
+
+	# 19.1 扩展 CBI 模组列表、永久允许选择任意可用串口、默认时区改为东八区
+	if [ -f "$CBI_FILE" ]; then
+		python3 - "$CBI_FILE" << 'PYEOF'
+import sys
+
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as f:
+    text = f.read()
+
+# 补充移远 RM500U 与广和通 Fibocom 常见 5G 模组 USB ID
+if '2c7c:0900' not in text:
+    text = text.replace(
+        '["2c7c:0801"] = "RM520N",',
+        '["2c7c:0801"] = "RM520N",\n        ["2c7c:0900"] = "RM500U",'
+    )
+if '["Fibocom"]' not in text:
+    text = text.replace(
+        '["USB-UART"] = {',
+        '["Fibocom"] = {\n        ["2cb7:0a05"] = "FM650",\n        ["2cb7:0104"] = "FM150",\n        ["0e8d:7127"] = "FM350"\n    },\n    ["USB-UART"] = {'
+    )
+
+# 默认时区设为东八区 (Etc/GMT-8)
+if 'o.default = "-8"' not in text:
+    text = text.replace(
+        'for _, zone in pairs(timezone) do\n    o:value(zone[2], zone[1])\nend',
+        'for _, zone in pairs(timezone) do\n    o:value(zone[2], zone[1])\nend\no.default = "-8"'
+    )
+
+# 永久追加通用 NMEA/GPSD 设备选项，并始终枚举 /dev/tty* 串口防止非白名单模组被锁死
+old_modem_block = '''if no_device then
+    o:value('mnf', translate("-- Modems not found --"))
+end
+
+o = s:option(ListValue, "port", translate("Modem port:"), translate("Select the NMEA port of the device."))
+if no_device then'''
+
+new_modem_block = '''o:value('Generic_NMEA', translate("Generic NMEA / GPSD"))
+no_device = false
+
+if no_device then
+    o:value('mnf', translate("-- Modems not found --"))
+end
+
+o = s:option(ListValue, "port", translate("Modem port:"), translate("Select the NMEA port of the device."))
+if no_device then'''
+
+if 'Generic_NMEA' not in text and old_modem_block in text:
+    text = text.replace(old_modem_block, new_modem_block, 1)
+
+with open(path, "w", encoding="utf-8") as f:
+    f.write(text)
+PYEOF
+	fi
+
+	# 19.2 在 config.lua 中为广和通与通用 NMEA 设备补充无冲突启动参数
+	if [ -f "$CFG_FILE" ] && ! grep -Fq "Generic_NMEA" "$CFG_FILE"; then
+		python3 - "$CFG_FILE" << 'PYEOF'
+import sys
+
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as f:
+    text = f.read()
+
+if 'GENERIC = {' not in text:
+    text = text.replace(
+        '    USB_UART = {',
+        '    GENERIC = {\n        START = {"-"},\n        STOP = {"-"}\n    },\n    USB_UART = {'
+    )
+if 'Generic_NMEA' not in text:
+    text = text.replace(
+        '        elseif string.find(CFG.modem_settings.modem, "USB-UART") then',
+        '        elseif string.find(CFG.modem_settings.modem, "Generic_NMEA") or string.find(CFG.modem_settings.modem, "Fibocom") then\n            modem.start = MODEM.GENERIC.START\n            modem.stop = MODEM.GENERIC.STOP\n        elseif string.find(CFG.modem_settings.modem, "USB-UART") then'
+    )
+
+with open(path, "w", encoding="utf-8") as f:
+    f.write(text)
+PYEOF
+	fi
+
+	# 19.3 将 OpenLayers 地图库 CDN 替换为国内移动网络访问更稳定的 unpkg 源
+	if [ -f "$VIEW_FILE" ]; then
+		sed -i 's|https://cdn\.jsdelivr\.net/npm/ol@v10\.6\.0/|https://unpkg.com/ol@10.6.0/|g' "$VIEW_FILE"
+	fi
+
+	# 19.4 生成完整简体中文翻译包（使菜单规范显示为“GPS 定位”）
+	mkdir -p "$PO_DIR"
+	cat << 'EOF' > "$PO_DIR/gpoint.po"
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: zh_Hans\n"
+
+msgid "GPoint"
+msgstr "GPS 定位"
+
+msgid "Overview"
+msgstr "实时定位"
+
+msgid "Settings"
+msgstr "参数设置"
+
+msgid "Service"
+msgstr "服务控制"
+
+msgid "Application settings"
+msgstr "模组与定位设置"
+
+msgid "Select mode and modem(s) to find location"
+msgstr "选择定位解析模式与 5G 模组 NMEA 串口（移远 RM500Q/RM520N 通常为 /dev/ttyUSB1）"
+
+msgid "Parser mode:"
+msgstr "解析模式："
+
+msgid "Timezone:"
+msgstr "时区："
+
+msgid "Modem(s):"
+msgstr "定位模组："
+
+msgid "Generic NMEA / GPSD"
+msgstr "通用 NMEA / GPSD 设备（不限品牌）"
+
+msgid "Modem port:"
+msgstr "NMEA 串口："
+
+msgid "Select the NMEA port of the device."
+msgstr "选择模组输出 NMEA 定位数据的串口（如 /dev/ttyUSB1 或 /dev/ttyACM*）"
+
+msgid "Address:"
+msgstr "服务器地址："
+
+msgid "Port:"
+msgstr "端口："
+
+msgid "Speed over ground:"
+msgstr "车速单位："
+
+msgid "Listen globally:"
+msgstr "允许局域网访问 GPSD："
+
+msgid "Remote server"
+msgstr "远程轨迹上报"
+
+msgid "Configuration of the remote navigation server"
+msgstr "配置 Traccar / Wialon 远程位置上报服务器"
+
+msgid "Enable server:"
+msgstr "启用远程上报："
+
+msgid "Enabling Remote Server service"
+msgstr "开启向远程服务器定时上报车辆经纬度与车速"
+
+msgid "Frequency:"
+msgstr "上报间隔（秒）："
+
+msgid "Frequency of sending data to the Remote Server"
+msgstr "向远程服务器上报定位数据的时间间隔"
+
+msgid "Details:"
+msgstr "卫星定位详情："
+
+msgid "Longitude:"
+msgstr "经度："
+
+msgid "Latitude:"
+msgstr "纬度："
+
+msgid "Altitude:"
+msgstr "海拔："
+
+msgid "Time (UTC):"
+msgstr "时间："
+
+msgid "Date:"
+msgstr "日期："
+
+msgid "Satellites:"
+msgstr "卫星数："
+
+msgid "Hdop:"
+msgstr "精度因子 (HDOP)："
+
+msgid "Course:"
+msgstr "航向："
+
+msgid "Speed:"
+msgstr "车速："
+EOF
+	[ -f "$PO_DIR/gpoint.po" ]
+}
+if [ -n "$GPOINT_DIR" ]; then
+	FIX "gpoint-enhancements" "$GPOINT_DIR" FIX_GPOINT_ENHANCE
+fi

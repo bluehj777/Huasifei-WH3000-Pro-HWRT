@@ -1,0 +1,27 @@
+# =========================================================
+# 配置文件：MEDIATEK-WIFI-YES.txt（华思飞 WH3000 Pro 8GB eMMC 硬件平台配置）
+# 作用说明：指定联发科 MT7981B (Filogic) 平台与 8GB eMMC 型号，保留双频 WiFi 6 + WED 硬件卸载，
+#           并启用板载 PWM 线性温控风扇与 MT7981 加密/TLS 硬件加速模块
+# =========================================================
+
+# 1. 目标架构与子平台（MediaTek ARM -> Filogic 820 / MT7981B）
+CONFIG_TARGET_mediatek=y
+CONFIG_TARGET_mediatek_filogic=y
+
+# 2. 目标路由器设备型号（华思飞 WH3000 Pro 8GB eMMC 版，兼容旧版 huasifei,wh3000-pro 无损升级）
+CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_huasifei_wh3000-pro-emmc=y
+
+# 3. 双频 WiFi 6 (2.4G + 5G) 无线驱动、WED 无线硬件卸载固件与 OpenSSL 完整版认证服务
+CONFIG_PACKAGE_kmod-mt7915e=y
+CONFIG_PACKAGE_kmod-mt7981-firmware=y
+CONFIG_PACKAGE_mt7981-wo-firmware=y
+CONFIG_PACKAGE_wpad-openssl=y
+
+# 4. 板载硬件 PWM 风扇驱动与官方原生 JS 线性温控界面（系统 -> 风扇控制）
+CONFIG_PACKAGE_kmod-hwmon-pwmfan=y
+CONFIG_PACKAGE_fancontrol=y
+CONFIG_PACKAGE_luci-app-fancontrol=y
+
+# 5. 联发科 MT7981B 硬件加解密与内核 TLS 卸载加速模块
+CONFIG_PACKAGE_kmod-cryptodev=y
+CONFIG_PACKAGE_kmod-tls=y

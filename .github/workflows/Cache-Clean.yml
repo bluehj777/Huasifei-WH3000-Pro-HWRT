@@ -1,0 +1,34 @@
+# ==============================================================================
+# 工作流名称：Cache-Clean（GitHub Actions 编译缓存定期清空）
+# 作用说明：每周定期清空全部历史构建缓存，确保交叉编译工具链与 ccache 定期全新重建，避免陈旧缓存污染
+# ==============================================================================
+name: Cache-Clean
+
+on:
+  # 定时清理计划（已注释关闭，避免自动清空可用编译缓存；如需定期重建可取消下方注释）
+  #schedule:
+  #  # UTC 时间每周一 18:00（即北京时间每周二凌晨 02:00）
+  #  - cron: 0 18 * * 1
+  # 仅支持手动触发清空缓存
+  workflow_dispatch:
+
+permissions: write-all
+
+env:
+  GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Projects
+        uses: actions/checkout@main
+
+      # 先判空再执行删除，避免当前仓库无任何缓存时 gh cache delete --all 返回非零退出码报错
+      - name: Cache Clean
+        run: |
+          if [ -n "$(gh cache list --limit 1 --json id --jq '.[].id')" ]; then
+            gh cache delete --all
+          else
+            echo "No caches to delete."
+          fi
