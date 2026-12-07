@@ -40,7 +40,7 @@
   - 默认双频 WiFi：**`HWRT-2G`** 与 **`HWRT-5G`**（密码均为 `12345678`，国家码 `CN`）
 - **体验与通用打磨（100% 继承母版）**：
   - Argon `openwrt-25.12` 蓝紫主题（空白登录背景 + 清爽登录页脚 + 后台右下角保留 Lua 兼容提示）
-  - 「重启」提级至一级主菜单（「退出」正上方）；`ttyd` 默认关闭按需网页开启；UPnP 默认启用+上下行速率置 0；Tailscale 注入 `TS_DEBUG_DISABLE_SRC_VALID_MARK=1` 防局域网分流断流；关闭 DNS 重绑定保护；网络诊断默认 `www.baidu.com`；HomeProxy 连通性测试精简为百度与 Google；菜单规范命名（`frp Client`/`frp客户端`、`WOL Ultra`/`网络唤醒`）
+  - 「重启」提级至一级主菜单（「退出」正上方）；`ttyd` 默认关闭按需网页开启；UPnP 默认启用+上下行速率置 0；Tailscale 注入 `TS_DEBUG_DISABLE_SRC_VALID_MARK=1` 并默认勾选禁用防火墙配置（`disable_fw_config='1'` / `--netfilter-mode=off`）防局域网与大内网 CGNAT 环境下本机透明代理断流；关闭 DNS 重绑定保护；网络诊断默认 `www.baidu.com`；HomeProxy 连通性测试精简为百度与 Google；菜单规范命名（`frp Client`/`frp客户端`、`WOL Ultra`/`网络唤醒`）
 - **外挂存储增强 (`=y`)**：
   - 内置 `Samba4` + `wsdd2`、`automount`、`ntfs3-mount`、`kmod-fs-ntfs3`、`kmod-fs-f2fs`、`f2fsck`、`mkf2fs`、`exfat` 与完整 USB 3.0 存储驱动，适配外接 64GB USB 移动存储
 - **自建镜像源隐私保护与官方补充源**：
