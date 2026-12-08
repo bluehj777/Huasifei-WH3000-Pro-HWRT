@@ -295,16 +295,19 @@ fi
 
 # 19. 深度优化 GPoint GPS 卫星定位插件：
 #     - 解除 VID:PID 硬编码白名单并补齐展锐/广和通常见 5G 模组，永久开放“通用 NMEA / GPSD 设备”与全串口列表，适配未来更换任意 5G 模组
-#     - 默认时区设为东八区 (Etc/GMT-8)，并将 OpenLayers 地图静态资源切换为国内更稳定的 unpkg 源
+#     - 默认时区设为东八区 ("8"，对应 GPoint 内部 unix + tz*3600 算法)，并将 OpenLayers 地图静态资源切换为国内更稳定的 unpkg 源
+#     - 修复 OpenWrt 25.12 新版 gpsd (list devices) 联动、gpsd.lua Socket 复用报错、gpsd 3.26.1 多行 POLL 解析与空值崩溃
 #     - 内置完整简体中文翻译包，菜单显示为“服务 -> GPS 定位”
 GPOINT_DIR=$(find "$PACKAGE_PATH" -maxdepth 3 -type d -name "luci-app-gpoint" 2>/dev/null | head -1)
 FIX_GPOINT_ENHANCE() {
 	local CBI_FILE="$GPOINT_DIR/luasrc/model/cbi/gpoint/gpoint.lua"
 	local CFG_FILE="$GPOINT_DIR/root/usr/share/gpoint/lib/config.lua"
+	local MAIN_FILE="$GPOINT_DIR/root/usr/share/gpoint/gpoint"
+	local GPSD_LUA="$GPOINT_DIR/root/usr/share/gpoint/lib/gpsd.lua"
 	local VIEW_FILE="$GPOINT_DIR/luasrc/view/gpoint/overview.htm"
 	local PO_DIR="$GPOINT_DIR/po/zh_Hans"
 
-	# 19.1 扩展 CBI 模组列表、永久允许选择任意可用串口、默认时区改为东八区
+	# 19.1 扩展 CBI 模组列表、永久允许选择任意可用串口、默认时区改为东八区 (UTC+8 -> "8")
 	if [ -f "$CBI_FILE" ]; then
 		python3 - "$CBI_FILE" << 'PYEOF'
 import sys
@@ -325,11 +328,11 @@ if '["Fibocom"]' not in text:
         '["Fibocom"] = {\n        ["2cb7:0a05"] = "FM650",\n        ["2cb7:0104"] = "FM150",\n        ["0e8d:7127"] = "FM350"\n    },\n    ["USB-UART"] = {'
     )
 
-# 默认时区设为东八区 (Etc/GMT-8)
-if 'o.default = "-8"' not in text:
+# 默认时区设为东八区 ("8" 对应 GPoint 内部 unix + timeZone * 3600 的 UTC+8 偏移)
+if 'o.default = "8"' not in text:
     text = text.replace(
         'for _, zone in pairs(timezone) do\n    o:value(zone[2], zone[1])\nend',
-        'for _, zone in pairs(timezone) do\n    o:value(zone[2], zone[1])\nend\no.default = "-8"'
+        'for _, zone in pairs(timezone) do\n    o:value(zone[2], zone[1])\nend\no.default = "8"'
     )
 
 # 永久追加通用 NMEA/GPSD 设备选项，并始终枚举 /dev/tty* 串口防止非白名单模组被锁死
@@ -383,12 +386,231 @@ with open(path, "w", encoding="utf-8") as f:
 PYEOF
 	fi
 
-	# 19.3 将 OpenLayers 地图库 CDN 替换为国内移动网络访问更稳定的 unpkg 源
+	# 19.3 修复 gpoint 主程序适配 OpenWrt 25.12 新版 /etc/config/gpsd 的 list devices 字段
+	if [ -f "$MAIN_FILE" ]; then
+		sed -i 's/or gpsd\.core\.device ~= modemConfig\.gpsd_device/or (type(gpsd.core.devices) == "table" and gpsd.core.devices[1] or gpsd.core.devices) ~= modemConfig.gpsd_device/' "$MAIN_FILE"
+		sed -i 's/uci:set("gpsd", "core", "device", modemConfig\.gpsd_device)/uci:delete("gpsd", "core", "device"); uci:set("gpsd", "core", "devices", { modemConfig.gpsd_device })/' "$MAIN_FILE"
+	fi
+
+	# 19.4 重写 lib/gpsd.lua：修复全局 Socket 复用报错、gpsd 3.26.1 多行 POLL 解析与静止/未定星字段空值崩溃
+	if [ -f "$GPSD_LUA" ]; then
+		cat << 'GPSDEOF' > "$GPSD_LUA"
+-------------------------------------------------------------
+-- luci-app-gpoint. Gnss information dashboard for 3G/LTE dongle.
+-------------------------------------------------------------
+-- Copyright 2021-2025 Vladislav Kadulin <spanky@yandex.ru>
+-- Licensed to the GNU General Public License v3.0
+
+local socket = require("socket")
+local json = require("luci.jsonc")
+local uci = require("luci.model.uci")
+local nixio = require("nixio.fs")
+local serial = require("serial")
+
+gpsd = {}
+
+local function createGnssForm()
+    return { warning = { app = { true, "" }, gga = { true, "" }, rmc = { true, "" }, vtg = { true, "" },
+                         gsa = { true, "not use" }, gp = { true, "" }, gns = { true, "not use" },
+                         server = { true, "" }, locator = { true, "" } },
+             gp = { hdop = '-', utc = '-', date = '-', spkm = '-', altitude = '-', unix = '-',
+                    longitude = '-', latitude = '-', cog = '-', nsat = '-' },
+             gga = { latitude = '-', longitude = '-', alt = '-', sat = '-' },
+             vtg = { speed = '-', course_t = '-' },
+             rmc = { date = '-', utc = '-' },
+             gns = { longitude = '-', latitude = '-' } }
+end
+
+local function addZero(val)
+    return tonumber(val) > 9 and tostring(val) or '0' .. tostring(val)
+end
+
+local function findTimeZone(time, date)
+    local datetime = { year, month, day, hour, min, sec }
+    local timeZone = uci:get("gpoint", "modem_settings", "timezone")
+
+    if timeZone == nil or timeZone == "auto" then
+        timeZone = 0
+    end
+
+    datetime.hour, datetime.min, datetime.sec = string.match(time, "(%d%d)(%d%d)(%d%d)")
+    datetime.day, datetime.month, datetime.year = string.match(date, "(%d%d)(%d%d)(%d%d)")
+    datetime.year = "20" .. datetime.year
+
+    local unix = os.time(datetime)
+    unix = unix + ((math.floor(tonumber(timeZone) * 100)) % 100) * 36
+    return unix + math.floor(tonumber(timeZone)) * 3600
+end
+
+local function degreesToNmea(coord)
+    local degrees = math.floor(coord)
+    coord = math.abs(coord) - degrees
+    local sign = coord < 0 and "-" or ""
+    return sign .. string.format("%02i%02.5f", degrees, coord * 60.00)
+end
+
+local function connectToGspd(ip, port)
+    local tcp = assert(socket.tcp())
+    tcp:settimeout(1.0)
+    local ok, e = tcp:connect(ip, port)
+    if not ok then
+        tcp:close()
+        return { true, "GPSD connect failed: " .. tostring(e) }, nil
+    end
+
+    tcp:send('?WATCH={"enable":true,"json":true};\r\n')
+    tcp:settimeout(0.4)
+    for _ = 1, 6 do
+        local line = tcp:receive('*l')
+        if not line or string.find(line, '"class":"WATCH"') then
+            break
+        end
+    end
+
+    tcp:send("?POLL;\r\n")
+    local poll_line = nil
+    for _ = 1, 8 do
+        local line = tcp:receive('*l')
+        if not line then
+            break
+        end
+        if string.find(line, '"class":"POLL"') then
+            poll_line = line
+            break
+        end
+    end
+    tcp:close()
+
+    if not poll_line then
+        return { true, "GPSD poll timeout" }, nil
+    end
+    return { false, "OK" }, poll_line
+end
+
+function gpsd.getAllData(modemConfig)
+    local GnssData = createGnssForm()
+    local gnssReq
+    GnssData.warning.app, gnssReq = connectToGspd(modemConfig.gpsd_ip, tonumber(modemConfig.gpsd_port))
+    if GnssData.warning.app[1] then
+        return GnssData
+    end
+
+    gnssReq = json.parse(gnssReq)
+    local tpv = gnssReq and gnssReq.tpv and gnssReq.tpv[1] or nil
+    local sky = gnssReq and gnssReq.sky and gnssReq.sky[1] or nil
+
+    if not tpv or not tpv.mode or tonumber(tpv.mode) < 2 or not tpv.lat or not tpv.lon then
+        local msg = "Waiting for GPS fix (mode " .. tostring(tpv and tpv.mode or 0) .. ")"
+        for _, i in pairs(GnssData.warning) do
+            i[2] = msg
+        end
+        return GnssData
+    end
+
+    -- FOR GP --
+    GnssData.gp.hdop = (sky and sky.hdop) and string.format("%0.2f", tonumber(sky.hdop)) or '-'
+    local raw_speed = tonumber(tpv.speed) or 0
+    GnssData.gp.spkm = string.format("%0.1f", modemConfig.gpsd_speed == '0' and (raw_speed * 3.6) or raw_speed)
+    local raw_alt = tonumber(tpv.alt or tpv.altMSL or tpv.altHAE)
+    GnssData.gp.altitude = raw_alt and string.format("%0.1f", raw_alt) or '-'
+    GnssData.gp.longitude = string.format("%0.6f", tonumber(tpv.lon))
+    GnssData.gp.latitude = string.format("%0.6f", tonumber(tpv.lat))
+    GnssData.gp.cog = tpv.track and string.format("%0.1f", tonumber(tpv.track)) or '-'
+    GnssData.gp.nsat = (sky and (sky.uSat or sky.nSat)) and tostring(sky.uSat or sky.nSat) or '-'
+
+    if tpv.time and string.find(tpv.time, 'T') then
+        local tpos = string.find(tpv.time, 'T')
+        local dstr = string.gsub(string.sub(tpv.time, 1, tpos - 1), '-', '')
+        local tstr = string.gsub(string.sub(tpv.time, tpos + 1, tpos + 8), ':', '')
+        GnssData.gp.date = string.sub(dstr, 7, 8) .. string.sub(dstr, 5, 6) .. string.sub(dstr, 3, 4)
+        GnssData.gp.unix = tstr
+    end
+
+    -- FOR GGA --
+    GnssData.gga.latitude = degreesToNmea(tonumber(tpv.lat))
+    GnssData.gga.longitude = degreesToNmea(tonumber(tpv.lon))
+    GnssData.gga.alt = GnssData.gp.altitude
+    GnssData.gga.sat = GnssData.gp.nsat
+
+    -- FOR VTG --
+    GnssData.vtg.speed = GnssData.gp.spkm
+    GnssData.vtg.course_t = GnssData.gp.cog
+
+    -- FOR RMC --
+    GnssData.rmc.date = GnssData.gp.date
+    GnssData.rmc.utc = GnssData.gp.unix
+
+    if GnssData.gp.unix ~= '-' and GnssData.gp.date ~= '-' then
+        local unixTime = findTimeZone(GnssData.gp.unix, GnssData.gp.date)
+        local dateTime = os.date("*t", unixTime)
+        GnssData.gp.utc = string.format("%s:%s", addZero(dateTime.hour), addZero(dateTime.min))
+        GnssData.gp.date = string.format("%s.%s.%d", addZero(dateTime.day), addZero(dateTime.month), dateTime.year)
+        GnssData.gp.unix = unixTime
+    end
+
+    for _, i in pairs(GnssData.warning) do
+        i[1] = false
+        i[2] = "OK"
+    end
+    return GnssData
+end
+
+local function sendModemATCommand(port, commands, msg)
+    local p = tonumber(string.sub(port, #port))
+    p = p > 2 and p - 1 or p + 1
+    p = string.gsub(port, '%d', tostring(p))
+    local error, resp = true, {
+        warning = {
+            app = { true, "Port is unavailable. Check the modem connections!" },
+            locator = {},
+            server = {}
+        }
+    }
+
+    if type(commands) == "string" then
+        commands = {commands}
+    end
+
+    if commands[1] ~= '-' then
+        local fport = nixio.glob("/dev/tty[A-Z][A-Z]*")
+        for name in fport do
+            if string.find(name, p) then
+                for i, command in ipairs(commands) do
+                    if command ~= '-' then
+                        error, resp = serial.write(p, command)
+                        if i < #commands then
+                            socket.sleep(0.5)
+                        end
+                    end
+                end
+            end
+        end
+    else
+        error, resp = false, { warning = { app = { false, msg or "Command not required" }, locator = {}, server = {} } }
+    end
+    return error, resp
+end
+
+function gpsd.startGNSS(port, commands)
+    local msg = "GOOD!"
+    return sendModemATCommand(port, commands, msg)
+end
+
+function gpsd.stopGNSS(port, commands)
+    local msg = "Stop command not required"
+    return sendModemATCommand(port, commands, msg)
+end
+
+return gpsd
+GPSDEOF
+	fi
+
+	# 19.5 将 OpenLayers 地图库 CDN 替换为国内移动网络访问更稳定的 unpkg 源
 	if [ -f "$VIEW_FILE" ]; then
 		sed -i 's|https://cdn\.jsdelivr\.net/npm/ol@v10\.6\.0/|https://unpkg.com/ol@10.6.0/|g' "$VIEW_FILE"
 	fi
 
-	# 19.4 生成完整简体中文翻译包（使菜单规范显示为“GPS 定位”）
+	# 19.6 生成完整简体中文翻译包（使菜单规范显示为“GPS 定位”）
 	mkdir -p "$PO_DIR"
 	cat << 'EOF' > "$PO_DIR/gpoint.po"
 msgid ""
