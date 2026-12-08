@@ -142,6 +142,8 @@ CONFIG_PACKAGE_kmod-wwan=y
 CONFIG_PACKAGE_luci-app-gpoint=y
 CONFIG_PACKAGE_gpsd=y
 CONFIG_PACKAGE_gpsd-clients=y
+# Python3 与 requests 库（支撑车载 GPS 定位脚本直接上报 Home Assistant，重刷保留配置后无需手动补装）
+CONFIG_PACKAGE_python3-requests=y
 
 # =========================================================
 # 6. 明确剔除的无用插件与冗余软件源 (=n，精简编译耗时)
