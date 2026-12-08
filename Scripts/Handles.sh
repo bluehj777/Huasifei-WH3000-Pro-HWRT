@@ -307,7 +307,7 @@ FIX_GPOINT_ENHANCE() {
 	local VIEW_FILE="$GPOINT_DIR/luasrc/view/gpoint/overview.htm"
 	local PO_DIR="$GPOINT_DIR/po/zh_Hans"
 
-	# 19.1 扩展 CBI 模组列表、永久允许选择任意可用串口、默认时区改为东八区 (UTC+8 -> "8")
+	# 19.1 扩展 CBI 模组列表、永久允许选择任意可用串口、默认解析模式设为 GPSD、默认东八区 ("8") 与 /dev/ttyUSB1
 	if [ -f "$CBI_FILE" ]; then
 		python3 - "$CBI_FILE" << 'PYEOF'
 import sys
@@ -328,6 +328,9 @@ if '["Fibocom"]' not in text:
         '["Fibocom"] = {\n        ["2cb7:0a05"] = "FM650",\n        ["2cb7:0104"] = "FM150",\n        ["0e8d:7127"] = "FM350"\n    },\n    ["USB-UART"] = {'
     )
 
+# 解析模式默认改为 GPSD
+text = text.replace('o.default = "nmea"', 'o.default = "gpsd"')
+
 # 默认时区设为东八区 ("8" 对应 GPoint 内部 unix + timeZone * 3600 的 UTC+8 偏移)
 if 'o.default = "8"' not in text:
     text = text.replace(
@@ -335,7 +338,7 @@ if 'o.default = "8"' not in text:
         'for _, zone in pairs(timezone) do\n    o:value(zone[2], zone[1])\nend\no.default = "8"'
     )
 
-# 永久追加通用 NMEA/GPSD 设备选项，并始终枚举 /dev/tty* 串口防止非白名单模组被锁死
+# 永久追加通用 NMEA/GPSD 设备选项，并始终枚举 /dev/tty* 串口（默认指向 /dev/ttyUSB1）
 old_modem_block = '''if no_device then
     o:value('mnf', translate("-- Modems not found --"))
 end
@@ -351,17 +354,51 @@ if no_device then
 end
 
 o = s:option(ListValue, "port", translate("Modem port:"), translate("Select the NMEA port of the device."))
+o.default = "/dev/ttyUSB1"
 if no_device then'''
 
 if 'Generic_NMEA' not in text and old_modem_block in text:
     text = text.replace(old_modem_block, new_modem_block, 1)
+
+# 补全下拉项文本翻译包裹（速度单位、是否监听局域网、围栏触发时机）
+text = text.replace('o:value(0, "Kilometers per hour")', 'o:value(0, translate("Kilometers per hour"))')
+text = text.replace('o:value(1, "Meters per second")', 'o:value(1, translate("Meters per second"))')
+text = text.replace('o:value(0, "No")', 'o:value(0, translate("No"))')
+text = text.replace('o:value(1, "Yes")', 'o:value(1, translate("Yes"))')
+text = text.replace('o:value("All", "All")', 'o:value("All", translate("All"))')
+text = text.replace('o:value("Coming", "Coming")', 'o:value("Coming", translate("Coming"))')
+text = text.replace('o:value("Leaving", "Leaving")', 'o:value("Leaving", translate("Leaving"))')
 
 with open(path, "w", encoding="utf-8") as f:
     f.write(text)
 PYEOF
 	fi
 
-	# 19.2 在 config.lua 中为广和通与通用 NMEA 设备补充无冲突启动参数
+	# 19.2 预设 /etc/config/gpoint 首次开机默认参数（GPSD 模式、东八区、/dev/ttyUSB1、127.0.0.1:2947）
+	local GPOINT_UCI_DEF="$GPOINT_DIR/root/etc/uci-defaults/61_luci-app-gpoint"
+	if [ -f "$GPOINT_UCI_DEF" ] && ! grep -Fq "gpoint.modem_settings.mode" "$GPOINT_UCI_DEF"; then
+		cat << 'UCIEOF' > "$GPOINT_UCI_DEF"
+#!/bin/sh
+
+if [ "$PKG_UPGRADE" != "1" ]; then
+	touch /etc/config/gpoint
+	uci set gpoint.modem_settings=modem_settings
+	uci set gpoint.modem_settings.mode='gpsd'
+	uci set gpoint.modem_settings.timezone='8'
+	uci set gpoint.modem_settings.port='/dev/ttyUSB1'
+	uci set gpoint.modem_settings.gpsd_ip='127.0.0.1'
+	uci set gpoint.modem_settings.gpsd_port='2947'
+	uci set gpoint.modem_settings.gpsd_speed='0'
+	uci set gpoint.modem_settings.listen_globally='0'
+	uci set gpoint.server_settings=server_settings
+	uci set gpoint.service_settings=service_settings
+	uci commit gpoint
+fi
+UCIEOF
+		chmod +x "$GPOINT_UCI_DEF"
+	fi
+
+	# 19.3 在 config.lua 中为广和通与通用 NMEA 设备补充无冲突启动参数
 	if [ -f "$CFG_FILE" ] && ! grep -Fq "Generic_NMEA" "$CFG_FILE"; then
 		python3 - "$CFG_FILE" << 'PYEOF'
 import sys
@@ -386,13 +423,13 @@ with open(path, "w", encoding="utf-8") as f:
 PYEOF
 	fi
 
-	# 19.3 修复 gpoint 主程序适配 OpenWrt 25.12 新版 /etc/config/gpsd 的 list devices 字段
+	# 19.4 修复 gpoint 主程序适配 OpenWrt 25.12 新版 /etc/config/gpsd 的 list devices 字段
 	if [ -f "$MAIN_FILE" ]; then
 		sed -i 's/or gpsd\.core\.device ~= modemConfig\.gpsd_device/or (type(gpsd.core.devices) == "table" and gpsd.core.devices[1] or gpsd.core.devices) ~= modemConfig.gpsd_device/' "$MAIN_FILE"
 		sed -i 's/uci:set("gpsd", "core", "device", modemConfig\.gpsd_device)/uci:delete("gpsd", "core", "device"); uci:set("gpsd", "core", "devices", { modemConfig.gpsd_device })/' "$MAIN_FILE"
 	fi
 
-	# 19.4 重写 lib/gpsd.lua：修复全局 Socket 复用报错、gpsd 3.26.1 多行 POLL 解析与静止/未定星字段空值崩溃
+	# 19.5 重写 lib/gpsd.lua：修复全局 Socket 复用报错、gpsd 3.26.1 多行 POLL 解析与静止/未定星字段空值崩溃
 	if [ -f "$GPSD_LUA" ]; then
 		cat << 'GPSDEOF' > "$GPSD_LUA"
 -------------------------------------------------------------
@@ -605,12 +642,19 @@ return gpsd
 GPSDEOF
 	fi
 
-	# 19.5 将 OpenLayers 地图库 CDN 替换为国内移动网络访问更稳定的 unpkg 源
+	# 19.6 将 OpenLayers 地图库 CDN 替换为国内移动网络访问更稳定的 unpkg 源，并汉化视图硬编码标题
 	if [ -f "$VIEW_FILE" ]; then
-		sed -i 's|https://cdn\.jsdelivr\.net/npm/ol@v10\.6\.0/|https://unpkg.com/ol@10.6.0/|g' "$VIEW_FILE"
+		sed -i \
+			-e 's|https://cdn\.jsdelivr\.net/npm/ol@v10\.6\.0/|https://unpkg.com/ol@10.6.0/|g' \
+			-e 's/GPoint: Router Location/<%:GPoint: Router Location%>/g' \
+			"$VIEW_FILE"
+	fi
+	local STATUS_VIEW="$GPOINT_DIR/luasrc/view/gpoint/service_status.htm"
+	if [ -f "$STATUS_VIEW" ]; then
+		sed -i 's/<h3>Service control<\/h3>/<h3><%:Service control%><\/h3>/g' "$STATUS_VIEW"
 	fi
 
-	# 19.6 生成完整简体中文翻译包（使菜单规范显示为“GPS 定位”）
+	# 19.7 生成完整简体中文翻译包（覆盖菜单、实时定位、参数设置、远程上报及 4 个高级标签页全部条目）
 	mkdir -p "$PO_DIR"
 	cat << 'EOF' > "$PO_DIR/gpoint.po"
 msgid ""
@@ -621,6 +665,9 @@ msgstr ""
 msgid "GPoint"
 msgstr "GPS 定位"
 
+msgid "GPoint: Router Location"
+msgstr "GPS 定位：路由器实时位置"
+
 msgid "Overview"
 msgstr "实时定位"
 
@@ -629,6 +676,24 @@ msgstr "参数设置"
 
 msgid "Service"
 msgstr "服务控制"
+
+msgid "Service control"
+msgstr "运行状态"
+
+msgid "Start"
+msgstr "启动"
+
+msgid "Reload"
+msgstr "重新加载"
+
+msgid "Stop"
+msgstr "停止"
+
+msgid "Enable"
+msgstr "启用"
+
+msgid "Disable"
+msgstr "禁用"
 
 msgid "Application settings"
 msgstr "模组与定位设置"
@@ -648,6 +713,15 @@ msgstr "定位模组："
 msgid "Generic NMEA / GPSD"
 msgstr "通用 NMEA / GPSD 设备（不限品牌）"
 
+msgid "-- Modems not found --"
+msgstr "-- 未检测到定位模组 --"
+
+msgid "-- disable --"
+msgstr "-- 已禁用 --"
+
+msgid "-- Wifi not found --"
+msgstr "-- 未检测到无线接口 --"
+
 msgid "Modem port:"
 msgstr "NMEA 串口："
 
@@ -663,8 +737,20 @@ msgstr "端口："
 msgid "Speed over ground:"
 msgstr "车速单位："
 
+msgid "Kilometers per hour"
+msgstr "公里/小时 (km/h)"
+
+msgid "Meters per second"
+msgstr "米/秒 (m/s)"
+
 msgid "Listen globally:"
 msgstr "允许局域网访问 GPSD："
+
+msgid "Yes"
+msgstr "是"
+
+msgid "No"
+msgstr "否"
 
 msgid "Remote server"
 msgstr "远程轨迹上报"
@@ -678,11 +764,128 @@ msgstr "启用远程上报："
 msgid "Enabling Remote Server service"
 msgstr "开启向远程服务器定时上报车辆经纬度与车速"
 
+msgid "Navigation data transmission protocol"
+msgstr "定位数据上报协议"
+
 msgid "Frequency:"
 msgstr "上报间隔（秒）："
 
 msgid "Frequency of sending data to the Remote Server"
 msgstr "向远程服务器上报定位数据的时间间隔"
+
+msgid "Login:"
+msgstr "设备 ID / 账号："
+
+msgid "Password:"
+msgstr "密码："
+
+msgid "If you don't use Password, leave the field empty"
+msgstr "如服务器无需密码验证，请留空"
+
+msgid "BlackBox enable:"
+msgstr "启用黑匣子离线缓存："
+
+msgid "Blackbox makes it possible to record and store data even in the absence of a cellular signal"
+msgstr "在无蜂窝网络信号时本地缓存轨迹点，恢复联网后自动补传"
+
+msgid "BlackBox cycle:"
+msgstr "黑匣子循环覆盖："
+
+msgid "Cyclic overwriting of data stored in the BlackBox"
+msgstr "缓存写满后自动覆盖最早的轨迹记录"
+
+msgid "BlackBox size:"
+msgstr "黑匣子最大条数："
+
+msgid "Number of sentences in the BlackBox"
+msgstr "离线黑匣子最多可缓存的定位记录条数"
+
+msgid "Clear BlackBox"
+msgstr "清空黑匣子缓存"
+
+msgid "Warning! After clearing the BlackBox, GNSS data will be destroyed!"
+msgstr "警告：清空黑匣子将永久删除所有本地离线轨迹数据！"
+
+msgid "Yandex Locator"
+msgstr "Yandex 基站/WiFi 辅助定位"
+
+msgid "GeoHash Filter"
+msgstr "静态防漂移滤波 (GeoHash)"
+
+msgid "Kalman Filter"
+msgstr "卡尔曼平滑滤波"
+
+msgid "Geofence"
+msgstr "电子围栏"
+
+msgid "Enable:"
+msgstr "启用："
+
+msgid "Enabling the Yandex locator"
+msgstr "启用 Yandex WiFi/基站无星辅助定位"
+
+msgid "Interface:"
+msgstr "无线接口："
+
+msgid "Select the Wi-Fi interface for Yandex locator"
+msgstr "选择用于扫描周边热点的无线接口"
+
+msgid "API Key:"
+msgstr "API 密钥："
+
+msgid "To work with the Yandex locator must use an API key"
+msgstr "使用 Yandex 辅助定位需填写有效的 API Key"
+
+msgid "Enabling GpointFilter"
+msgstr "启用 GeoHash 静态防漂移过滤"
+
+msgid "Above the specified speed, the filter will be disabled"
+msgstr "当车速高于此阈值时自动关闭防漂移过滤"
+
+msgid "Jump:"
+msgstr "防抖次数："
+
+msgid "Enabling KalmanFilter"
+msgstr "启用卡尔曼运动轨迹平滑滤波"
+
+msgid "Noise:"
+msgstr "噪声系数："
+
+msgid "Enabling geofencing"
+msgstr "启用电子围栏区域监测"
+
+msgid "Getting information about the entry or exit of the router from the selected zone"
+msgstr "监测车辆/设备是否进入或离开设定的地理围栏区域"
+
+msgid "Area:"
+msgstr "围栏半径："
+
+msgid "Range of the geofence"
+msgstr "设定电子围栏覆盖范围"
+
+msgid "Enable script:"
+msgstr "启用触发脚本："
+
+msgid "Execute the script in case of hitting or exiting the router from the geofence"
+msgstr "当设备进入或离开围栏区域时自动执行自定义脚本"
+
+msgid "Script PATH:"
+msgstr "脚本路径："
+
+msgid "When:"
+msgstr "触发时机："
+
+msgid "In which case to execute the script"
+msgstr "选择在进入、离开或双向均触发脚本"
+
+msgid "All"
+msgstr "进入或离开均触发"
+
+msgid "Coming"
+msgstr "仅进入围栏时触发"
+
+msgid "Leaving"
+msgstr "仅离开围栏时触发"
 
 msgid "Details:"
 msgstr "卫星定位详情："
@@ -718,4 +921,10 @@ EOF
 }
 if [ -n "$GPOINT_DIR" ]; then
 	FIX "gpoint-enhancements" "$GPOINT_DIR" FIX_GPOINT_ENHANCE
+fi
+
+# 20. 将 gpsd 默认串口由 /dev/ttyUSB0 改为 /dev/ttyUSB1（精准匹配移远 RM500Q/RM520N NMEA 定位口）
+GPSD_CONF="$FEEDS_PATH/packages/utils/gpsd/files/gpsd.config"
+if [ -f "$GPSD_CONF" ]; then
+	FIX "gpsd-default-ttyusb1" "$GPSD_CONF" sed -i "s|/dev/ttyUSB0|/dev/ttyUSB1|g" "$GPSD_CONF"
 fi
