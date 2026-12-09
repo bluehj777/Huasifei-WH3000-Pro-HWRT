@@ -348,7 +348,7 @@ jobs:
               [ -f "$FILE" ] || continue
               BASENAME=$(basename "$FILE")
               case "$BASENAME" in
-                *.buildinfo|profiles.json) continue ;;
+                *.buildinfo|profiles.json|*-bl31-uboot.fip|*-preloader.bin|mt79*-ram-*.bin) continue ;;
                 sha256sums)
                   sed "s/\*immortalwrt-/*immortalwrt-${WRT_FMT_LOWER}-/g; s/_/-/g" "$FILE" > "./upload/${WRT_FMT_LOWER}-${BASENAME}"
                   ;;
