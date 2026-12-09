@@ -49,7 +49,7 @@ MAKE
 				{
 					echo 'mkdir -p /etc/apk/repositories.d'
 					echo 'cat << "EOF" > /etc/apk/repositories.d/distfeeds.list'
-					echo "${MIRROR_BASE}/targets/${WRT_TARGET}/${WRT_SUBTARGET}/packages-apk/packages.adb"
+					echo "${MIRROR_BASE}/targets/${WRT_TARGET}/${WRT_SUBTARGET}/${MIRROR_SUBDIR}/packages_apk/packages.adb"
 					for FEED in "${ENABLED_FEEDS[@]}"; do
 						echo "${MIRROR_BASE}/packages/${WRT_ARCH}/${MIRROR_SUBDIR}/apk/${FEED}/packages.adb"
 					done
@@ -75,7 +75,7 @@ MAKE
 				{
 					echo 'mkdir -p /etc/opkg'
 					echo 'cat << "EOF" > /etc/opkg/distfeeds.conf'
-					echo "src/gz immortalwrt_kmods ${MIRROR_BASE}/targets/${WRT_TARGET}/${WRT_SUBTARGET}/packages"
+					echo "src/gz immortalwrt_kmods ${MIRROR_BASE}/targets/${WRT_TARGET}/${WRT_SUBTARGET}/${MIRROR_SUBDIR}/packages"
 					for FEED in "${ENABLED_FEEDS[@]}"; do
 						echo "src/gz immortalwrt_${FEED} ${MIRROR_BASE}/packages/${WRT_ARCH}/${MIRROR_SUBDIR}/${FEED}"
 					done

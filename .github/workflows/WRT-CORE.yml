@@ -366,10 +366,10 @@ jobs:
             STAGE_DIR="./mirror_stage/snapshots"
             rm -rf ./mirror_stage
             if [[ "$WRT_FMT" == "APK" ]]; then
-              TARGET_PKG_DEST="$STAGE_DIR/targets/$WRT_TARGET/$WRT_SUBTARGET/packages-apk"
+              TARGET_PKG_DEST="$STAGE_DIR/targets/$WRT_TARGET/$WRT_SUBTARGET/$WRT_MIRROR_DIR/packages_apk"
               ARCH_PKG_DEST="$STAGE_DIR/packages/$WRT_ARCH/$WRT_MIRROR_DIR/apk"
             else
-              TARGET_PKG_DEST="$STAGE_DIR/targets/$WRT_TARGET/$WRT_SUBTARGET/packages"
+              TARGET_PKG_DEST="$STAGE_DIR/targets/$WRT_TARGET/$WRT_SUBTARGET/$WRT_MIRROR_DIR/packages"
               ARCH_PKG_DEST="$STAGE_DIR/packages/$WRT_ARCH/$WRT_MIRROR_DIR"
             fi
 

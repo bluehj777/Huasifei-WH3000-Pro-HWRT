@@ -2,7 +2,7 @@
 # 注：默认使用占位域名 xxx.xxxx.xxx 保护公开仓库隐私，刷机后执行 `set-mirror 您的域名` 即可替换为真实自建源
 mkdir -p /etc/opkg
 cat << "EOF" > /etc/opkg/distfeeds.conf
-src/gz immortalwrt_kmods https://xxx.xxxx.xxx/mirror/open/Immortalwrt/snapshots/targets/mediatek/filogic/packages
+src/gz immortalwrt_kmods https://xxx.xxxx.xxx/mirror/open/Immortalwrt/snapshots/targets/mediatek/filogic/huasifei-pro/packages
 src/gz immortalwrt_base https://xxx.xxxx.xxx/mirror/open/Immortalwrt/snapshots/packages/aarch64_cortex-a53/huasifei-pro/base
 src/gz immortalwrt_luci https://xxx.xxxx.xxx/mirror/open/Immortalwrt/snapshots/packages/aarch64_cortex-a53/huasifei-pro/luci
 src/gz immortalwrt_packages https://xxx.xxxx.xxx/mirror/open/Immortalwrt/snapshots/packages/aarch64_cortex-a53/huasifei-pro/packages
